@@ -53,7 +53,10 @@ l
 
 Notice that the registration process of the server is done
 automatically if the -q option is not set. The remote end as seen
-by www.frozen-bubble.org is used as IP, and the TCP port used
+by the master server is used as IP, and the TCP port used
 (defaults to 1511 or specified with -p) as port. If you're using
 host/port forwarding, you can use the options -H and -P to
-register the proper host/port as seen from outside.
+register the proper host/port as seen from outside. The master
+server (HTTPS only) can be changed with the -M option, e.g.:
+
+M https://fb.games.uurl.cz

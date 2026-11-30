@@ -140,6 +140,9 @@ My::Builder->new(
 	'File::Which'		    => 0,
         'Compress::Bzip2'           => 0,
         'IPC::System::Simple'       => 0,
+        'HTTP::Tiny'                => '0.025', # master server over HTTPS
+        'IO::Socket::SSL'           => '1.42',
+        'Net::SSLeay'               => '1.49',
 
     },
 )->create_build_script;
