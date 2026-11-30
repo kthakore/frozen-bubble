@@ -5,6 +5,7 @@ use IO::Socket;
 use Fcntl;
 use Errno qw(:POSIX);
 use POSIX qw(uname);
+use HTTP::Tiny;
 
 use Time::HiRes qw(gettimeofday sleep);
 use Games::FrozenBubble::Stuff;
@@ -64,7 +65,15 @@ sub discover_lan_servers {
 our $sock;
 our $ping = 200;
 
-our $masterserver;  #- for forcing the masterserver on commandline
+#- base URL of the master server (server list and geolocation); HTTPS only
+our $default_masterserver = 'https://fb.games.uurl.cz';
+our $masterserver;  #- for forcing the masterserver on commandline (base URL)
+
+sub masterserver_url() {
+    my $url = $masterserver || $default_masterserver;
+    $url =~ s{/+$}{};
+    return $url;
+}
 
 sub send_($) {
     my ($msg) = @_;
@@ -365,76 +374,33 @@ sub reconnect() {
 sub http_download($) {
     my ($url) = @_;
 
-    my ($host, $port, $path) = $url =~ m,^http://([^/:]+)(?::(\d+))?(/\S*)?$,;
-    $port ||= 80;
-
-    my $sock = IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port, Proto => 'tcp', Timeout => 5);
-    if (!$sock) {
-        print STDERR "Couldn't connect to $host:$port:\n\t$@\n";
+    if ($url !~ m,^https?://,) {
+        print STDERR "http_download: unsupported URL $url\n";
         return;
     }
-    $sock->autoflush;
 
     my ($sysname, undef, undef, undef, $machine) = uname();
-    my $bytes = syswrite($sock, join("\r\n",
-                                     "GET $path HTTP/1.0",
-                                     "Host: $host:$port",
-                                     "User-Agent: Frozen-Bubble client version $Games::FrozenBubble::VERSION (protocol version $proto_major.$proto_minor) on $sysname/$machine",
-                                     "", ""));
-    if (!$bytes) {
-        close $sock;
-        return;
+    my $http = HTTP::Tiny->new(
+        agent      => "Frozen-Bubble client version $Games::FrozenBubble::VERSION (protocol version $proto_major.$proto_minor) on $sysname/$machine",
+        timeout    => 5,
+        verify_SSL => 1,
+        max_size   => 10*1024*1024,
+    );
+    my $response = $http->get($url);
+    if ($response->{success}) {
+        return $response->{content};
     }
-
-    #- skip until empty line
-    my ($now, $last, $buf, $tmp) = 0;
-    my $read = sub {
-        my $got = sysread($sock, $buf, 1);
-        if ($got == 0) {
-            die 'eof';
-        } elsif (!defined($got)) {
-            die "sys error: $!";
-        } else {
-            $tmp .= $buf;
-        };
-    };
-    eval {
-        do {
-            $last = $now;
-            &$read; &$read if $buf =~ /\015/;
-            $now = $buf =~ /\012/;
-        } until $now && $last;
-
-        if ($tmp =~ m|^HTTP/\d\.\d (.*\b(\d+)\b.*)| && $2 == 200) {
-            $tmp = '';
-            while (1) { &$read }
-        } else {
-            die "HTTP error fetching http://$host:$port$path: $1\n";
-        }
-    };
-
-    if ($@ =~ /^eof/) {
-        close $sock;
-        return $tmp;
-    } elsif ($@ =~ /^alarm/) {
-        die;
-    } else {
-        print STDERR "http_download: $@\n";
-        close $sock;
-        return;
-    }
+    print STDERR "http_download: error fetching $url: $response->{status} $response->{reason}\n";
+    print STDERR "\t$response->{content}\n" if $response->{status} == 599;
+    return;
 }
 
 sub get_server_list() {
-    my @masters = qw(http://www.frozen-bubble.org/servers/serverlist
-                     http://frozen-bubble.sourceforge.net/serverlist
-                     http://webother.linuxfr.org/serverlist
-                     http://fb.mandrivalinux.org/serverlist);
-    foreach ($masterserver || map { "$_-$proto_major" } @masters) {
-        my $serverlist = http_download($_);
-        defined $serverlist and return $serverlist;
-    }
-    return;
+    return http_download(masterserver_url() . "/servers/serverlist-$proto_major");
+}
+
+sub geolocate_url() {
+    return masterserver_url() . "/servers/geolocate";
 }
 
 our $myid;

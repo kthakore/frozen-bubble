@@ -209,7 +209,8 @@ GetOptions("fullscreen|fs!" => \$fullscreen,
  --joysticks-info       print information about detected joystick(s) on startup
  --no-echo              when sound is enabled, disable echoing each typed character with a typewriter sound
  --my-nick <nick>       for net/lan games, use this nick instead of username (max 10 chars, ASCII alphanumeric plus dash and underscore only)
- --private              when starting a net game, don't use http://hostip.info/ to retrieve your geographical position to send it to other players
+ --master-server <url>  use this master server (base URL, e.g. https://host) for retrieving the server list and the geographical position
+ --private              when starting a net game, don't ask the master server for your geographical position to send it to other players
  --record <dir>         specify the recording directory (normally, records are saved in the directory '$FBHOME/records')
  --auto-record          automatically record all applicable games (normally, a record is triggered by hitting the Print Screen key during a game)
  --comment '...'        add the comment enclosed between simple quotes to records (must not contain anything else than ASCII), it will be shown on console when playing back the record later
@@ -4406,26 +4407,24 @@ sub smg_choose_game() {
     Games::FrozenBubble::Net::send_and_receive('NICK', $mynick);
 
     my $geolocate = sub {
-        smg_add_status_msg(loc("*** Please wait, retrieving your geographical location from http://hostip.info/..."));
+        smg_add_status_msg(loc("*** Please wait, retrieving your geographical location from the master server..."));
         eval {
             local $SIG{ALRM} = sub { die "alarm\n" };
             alarm 5;
-            my $data = Games::FrozenBubble::Net::http_download('http://api.hostip.info/get_html.php?position=true');
+            my $data = Games::FrozenBubble::Net::http_download(Games::FrozenBubble::Net::geolocate_url());
             ($mylatitude) = $data =~ /Latitude: (-?\S{1,5})/;
             ($mylongitude) = $data =~ /Longitude: (-?\S{1,5})/;
             if (defined($mylatitude)) {
                 smg_add_status_msg(loc("*** Done, you are positioned as the flashing red dot!"));
             } else {
-                smg_add_status_msg(loc("*** hostip.info doesn't know the geographical location of your IP address"));
-                smg_add_status_msg(loc("*** If you want that your location appears on the map, fix your entry at http://hostip.info/"));
-                smg_add_status_msg(loc("*** Then type /geolocate to see yourself on the map"));
+                smg_add_status_msg(loc("*** The master server doesn't know the geographical location of your IP address"));
                 $mylatitude = '';
             }
             alarm 0;
         };
         if ($@) {
             if ($@ =~ /^alarm/) {
-                smg_add_status_msg(loc("*** hostip.info didn't reply within 5 seconds, giving up"));
+                smg_add_status_msg(loc("*** The master server didn't reply within 5 seconds, giving up"));
             }
             $mylatitude = '';
         }
@@ -6428,9 +6427,15 @@ server to set your nick
 
 =item B<--private>
 
-after connecting to a server for a NET game, don't use
-http://hostip.info/ to retrieve your geographical position to
-send it to other players
+after connecting to a server for a NET game, don't ask the
+master server for your geographical position to send it to
+other players
+
+=item B<--master-server> I<url>
+
+use the specified master server (base URL, for example
+https://fb.games.uurl.cz) for retrieving the list of
+NET game servers and your geographical position
 
 =item B<--record> I<directory>
 
