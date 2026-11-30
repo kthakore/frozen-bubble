@@ -41,6 +41,7 @@
 #include <pwd.h>
 #include <signal.h>
 #include <regex.h>
+#include <sys/wait.h>
 
 #include <glib.h>
 #include <curl/curl.h>
@@ -90,12 +91,16 @@ int interval_reregister = DEFAULT_INTERVAL_REREGISTER;
 static int max_transmission_rate = DEFAULT_MAX_TRANSMISSION_RATE;
 static int gracetime = DEFAULT_GRACETIME;
 
+#define PLAYERS_REPORT_DELAY 5        // seconds
+#define PLAYERS_REPORT_HEARTBEAT 240  // seconds
+
 static int lan_game_mode = 0;
 
 static int tcp_server_socket;
 static int udp_server_socket = -1;
 
 static int quiet = 0;
+static int report_players = 1;  // report the players to the master server (option -r disables)
 
 static char* master_server = NULL;
 
@@ -195,13 +200,13 @@ void conn_terminated(int fd, char* reason)
                 l2(OUTPUT_TYPE_CONNECT, "[%d] Closing connection: %s", fd, reason);
                 close(fd);
                 free(incoming_data_buffers[fd]);
-                if (nick[fd] != NULL) {
-                        free(nick[fd]);
-                }
-                if (geoloc[fd] != NULL) {
-                        free(geoloc[fd]);
-                }
+                // reset the pointers: players_report() (game.c) goes through all fds
+                free(nick[fd]);
+                nick[fd] = NULL;
+                free(geoloc[fd]);
+                geoloc[fd] = NULL;
                 free(IP[fd]);
+                IP[fd] = NULL;
                 new_conns = g_list_remove(new_conns, GINT_TO_POINTER(fd));
                 player_part_game(fd);                       // this is where the recursive call can come from (process_msg_prio with a failed send)
                 player_disconnects(fd);
@@ -393,6 +398,8 @@ static char * get_greets_msg(void)
 }
 
 static char * http_get(const char* path);
+void report_players_if_needed(void);
+static int report_players_wanted(void);
 static void download_blacklisted_IPs()
 {
         char* doc = http_get("/servers/blacklisted_IPs");
@@ -433,6 +440,8 @@ void connections_manager(void)
                         calculate_list_games();
                 recalculate_list_games = 0;
 
+                report_players_if_needed();
+
                 if (!need_another_run) {
                         FD_ZERO(&conns_set);
                         g_list_foreach(conns, fill_conns_set, &conns_set);
@@ -442,7 +451,8 @@ void connections_manager(void)
                         if (udp_server_socket != -1)
                                 FD_SET(udp_server_socket, &conns_set);
 
-                        tv.tv_sec = 30;
+                        // wake up for the pending report of changed players
+                        tv.tv_sec = players_changed && report_players_wanted() ? PLAYERS_REPORT_DELAY : 30;
                         tv.tv_usec = 0;
 
                         if ((retval = select(FD_SETSIZE, &conns_set, NULL, NULL, &tv)) == -1) {
@@ -591,6 +601,7 @@ static void help(void)
         printf("     -p port                   set the server port (defaults to %d)\n", DEFAULT_PORT);
         printf("     -P port                   set the server port as seen from outside (defaults to the port specified with -p)\n");
         printf("     -q                        \"quiet\" mode: don't automatically register the server to the master server\n");
+        printf("     -r                        don't report the players (nick, geolocation, state) to the master server\n");
         printf("     -t max_transmission_rate  set the maximum transmission rate, in bytes per second (defaults to %d)\n", DEFAULT_MAX_TRANSMISSION_RATE);
         printf("     -u user                   switch daemon to specified user\n");
         printf("     -z                        set that there is no preferred language for the server (see -a)\n");
@@ -825,6 +836,10 @@ static void handle_parameter(char command, char * param) {
                 printf("-q: quiet mode: will not register to the master server\n");
                 quiet = TRUE;
                 break;
+        case 'r':
+                printf("-r: will not report the players to the master server\n");
+                report_players = 0;
+                break;
         case 't':
                 max_transmission_rate = charstar_to_int(param);
                 if (max_transmission_rate != 0)
@@ -864,7 +879,7 @@ void create_server(int argc, char **argv)
         int valone = 1;
 
         while (1) {
-                int c = getopt(argc, argv, "a:A:c:df:g:hH:i:lLm:M:n:o:p:P:qt:u:z");
+                int c = getopt(argc, argv, "a:A:c:df:g:hH:i:lLm:M:n:o:p:P:qrt:u:z");
                 if (c == -1)
                         break;
 
@@ -995,7 +1010,7 @@ static size_t http_write_cb(char * ptr, size_t size, size_t nmemb, void * userda
 
 /* Retrieves master_server + path over HTTPS. Returns a malloc'ed
  * NUL-terminated document, or NULL on any error (including non-200). */
-static char * http_get(const char * path)
+static char * http_request(const char * path, const char * postfields)
 {
         struct http_buffer buf = { NULL, 0 };
         struct utsname uname_;
@@ -1032,6 +1047,8 @@ static char * http_get(const char * path)
         curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, http_write_cb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
+        if (postfields)
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postfields);
 
         rc = curl_easy_perform(curl);
         if (rc == CURLE_OK)
@@ -1056,6 +1073,11 @@ static char * http_get(const char * path)
                 buf.data = strdup("");
         l1(OUTPUT_TYPE_DEBUG, "HTTP_GET: read %zu bytes", buf.size);
         return buf.data;
+}
+
+static char * http_get(const char * path)
+{
+        return http_request(path, NULL);
 }
 
 static void log_master_server_tags(char * doc)
@@ -1125,4 +1147,73 @@ void unregister_server() {
                         free(doc);
                 }
         }
+}
+
+/* Players reported to the master server, shown on its status page: the whole
+ * list (players_report() of game.c) is sent when it changes, at most every
+ * PLAYERS_REPORT_DELAY seconds, and again every PLAYERS_REPORT_HEARTBEAT
+ * seconds while players are connected (the master forgets players that are
+ * not reported for a while). Sent from a child process, like registering. */
+static time_t last_players_report = 0;
+static int players_in_last_report = 0;
+
+static int report_players_wanted(void)
+{
+        return report_players && !quiet && !lan_game_mode;
+}
+
+void report_players_if_needed(void)
+{
+        time_t now;
+        char * list, * host, * players, * body;
+        const char * p;
+        int count = 0;
+        pid_t pid;
+
+        if (!report_players_wanted())
+                return;
+        while (waitpid(-1, NULL, WNOHANG) > 0)
+                ;
+        now = get_current_time();
+        if (players_changed) {
+                if (now - last_players_report < PLAYERS_REPORT_DELAY)
+                        return;
+        } else if (players_in_last_report == 0 || now - last_players_report < PLAYERS_REPORT_HEARTBEAT) {
+                return;
+        }
+        players_changed = 0;
+
+        list = players_report();
+        for (p = list; *p; p++)
+                if (*p == '\n')
+                        count++;
+        // nothing to tell: no players now and none reported last time
+        if (count == 0 && players_in_last_report == 0) {
+                free(list);
+                return;
+        }
+        last_players_report = now;
+        players_in_last_report = count;
+        host = curl_easy_escape(NULL, external_hostname, 0);
+        players = curl_easy_escape(NULL, list, 0);
+        body = asprintf_("host=%s&port=%d&players=%s", host ? host : "", external_port, players ? players : "");
+        curl_free(host);
+        curl_free(players);
+        free(list);
+
+        pid = fork();
+        if (pid < 0) {
+                l1(OUTPUT_TYPE_ERROR, "Cannot fork: %s", strerror(errno));
+        } else if (pid == 0) {
+                char * doc = http_request("/servers/players.php", body);
+                if (doc != NULL && !strstr(doc, "FB_TAG_PLAYERS_UPDATED")) {
+                        l1(OUTPUT_TYPE_ERROR, "Problem reporting the players to '%s'.", master_server);
+                        log_master_server_tags(doc);
+                }
+                free(doc);
+                _exit(EXIT_SUCCESS);
+        } else {
+                l1(OUTPUT_TYPE_DEBUG, "reporting %d player(s) to the master server", count);
+        }
+        free(body);
 }

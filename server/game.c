@@ -174,6 +174,7 @@ static void list_games_aux(gpointer data, gpointer user_data)
 void calculate_list_games(void)
 {
         char * free_players;
+        players_changed = 1;
         list_games_str[0] = '\0';
         list_playing_geolocs_str[0] = '\0';
         players_in_game = 0;
@@ -258,6 +259,37 @@ int find_player_number(struct game *g, int fd)
                         return i;
         l0(OUTPUT_TYPE_ERROR, "Internal error");
         exit(EXIT_FAILURE);
+}
+
+/* set when the players change (nick, geolocation, game state, connection),
+ * the list is then reported to the master server (net.c) */
+int players_changed = 0;
+
+/* List of the players for the master server, one line per player with a nick:
+ * "<state> <geoloc> <nick>\n"; state: free | waiting (in an open game) | playing;
+ * geoloc: "latitude:longitude" as sent by the client (GEOLOC), "-" when unknown. */
+char* players_report(void)
+{
+        GString * s = g_string_new("");
+        int fd;
+        for (fd = 0; fd < 256; fd++) {
+                struct game * g = find_game_by_fd(fd);
+                const char * name = nick[fd];
+                const char * state = "free";
+                const char * geo = geoloc[fd];
+                if (g) {
+                        int i = find_player_number(g, fd);
+                        if (i >= 0)
+                                name = g->players_nick[i];
+                        state = g->status == GAME_STATUS_PLAYING ? "playing" : "waiting";
+                }
+                if (name == NULL || name[0] == '\0')
+                        continue;
+                if (geo == NULL || geo[0] == '\0' || strpbrk(geo, " \r\n"))
+                        geo = "-";
+                g_string_append_printf(s, "%s %s %s\n", state, geo, name);
+        }
+        return g_string_free(s, FALSE);
 }
 
 static void real_start_game(struct game* g)
