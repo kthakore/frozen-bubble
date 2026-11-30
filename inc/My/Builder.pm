@@ -125,8 +125,8 @@ sub ACTION_server {
                 extra_compiler_flags => [
                     qw(-g -Wall -Werror -pipe), # verbatim from Makefile
                     '-I' . $server_directory, # does not seem to be necessary
-                    $cbuilder->split_like_shell(`pkg-config glib-2.0 --cflags`),
-                    $cbuilder->split_like_shell(`pkg-config glib-2.0 --libs`),
+                    $cbuilder->split_like_shell(`pkg-config glib-2.0 libcurl --cflags`),
+                    $cbuilder->split_like_shell(`pkg-config glib-2.0 libcurl --libs`),
                 ],
             );
         }
@@ -134,7 +134,7 @@ sub ACTION_server {
             objects            => \@ofiles,
             exe_file           => catfile($server_directory, $otarget),
             extra_linker_flags => [
-                $cbuilder->split_like_shell(`pkg-config glib-2.0 --libs`),
+                $cbuilder->split_like_shell(`pkg-config glib-2.0 libcurl --libs`),
             ],
         );
     }
